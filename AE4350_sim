@@ -1,0 +1,1072 @@
+"""
+Swarm exploration with evolutionary policy search on synthetic terrains.
+
+Author: Diego Grendene
+"""
+
+# === Imports ===
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+from matplotlib.colors import ListedColormap, BoundaryNorm
+from copy import deepcopy
+from joblib import Parallel, delayed
+
+# ======================================================================================
+#                                  GLOBAL PARAMETERS
+# ======================================================================================
+
+# World / agents
+WORLD_SIZE = 200
+N_AGENTS = 10
+CRATER_CENTER = (100, 100)
+CRATER_RADIUS = 30
+SENSING_RADIUS = 5              # radius of circular fog-clearing footprint
+MAX_STEPS = 300
+SPEED = 2.0                     # fixed per-step speed for all rovers
+BOUNCE_FRAMES_MAX = 3           # max cooldown frames after a collision
+
+# Separation field parameters
+SEPARATION_RANGE = 50.0         # falloff distance (px)
+SEPARATION_D0 = 1.0             # characteristic "personal space" (px)
+
+# Labels for the 5 weights in the policy vector
+LABELS = [
+    "Fog-seeking (w0)",
+    "Separation (w1)",
+    "Jitter (w2)",
+    "Greediness (w3)",
+    "Wall-avoidance (w4)",
+]
+
+# Reproducible RNG for the whole file
+rng = np.random.default_rng(42)
+
+# Precompute integer offsets for circular fog clearing (faster than recomputing every step)
+CIRC_OFFSETS = np.array(
+    [
+        (i, j)
+        for i in range(-SENSING_RADIUS, SENSING_RADIUS + 1)
+        for j in range(-SENSING_RADIUS, SENSING_RADIUS + 1)
+        if i * i + j * j <= SENSING_RADIUS * SENSING_RADIUS
+    ]
+)
+
+# ======================================================================================
+#                                  TERRAIN GENERATION
+# ======================================================================================
+
+def generate_crater(world_size, center, radius):
+    """
+    Smooth 'crater-like' scalar field:
+    - Free space values < 1.0
+    - Obstacles/impassable cells >= 1.0 (we use 1.2)
+    """
+    x = np.linspace(0, world_size - 1, world_size)
+    y = np.linspace(0, world_size - 1, world_size)
+    X, Y = np.meshgrid(x, y)
+    dist = np.sqrt((X - center[0]) ** 2 + (Y - center[1]) ** 2)
+    return np.clip(1 - np.exp(-((dist / radius) ** 2)), 0, 1)
+
+
+def add_crater_wall_with_gaps(
+    terrain,
+    center,
+    radius,
+    wall_thickness=3,
+    num_gaps=4,
+    gap_width=0.35,  # radians (~20°)
+    seed=123,
+):
+    """
+    Draw a thick circular wall (obstacle=1.2) with clean arc gaps.
+
+    Parameters
+    ----------
+    terrain : Terrain scalar field; cells >= 1.0 considered obstacles.
+    center : Circle center (cx, cy).
+    radius : Base radius used to place the wall ring.
+    wall_thickness : thickness (in pixels) of the wall ring.
+    num_gaps : Number of arc gaps (fully traversable).
+    gap_width : Angular width (radians) of each gap.
+    seed : RNG seed for gap placement.
+
+    Returns
+    -------
+    terrain : Modified terrain with walls and gaps.
+    """
+
+    cx, cy = center
+    rng_local = np.random.default_rng(seed)
+
+    # Grid coordinates
+    Y, X = np.indices((WORLD_SIZE, WORLD_SIZE))
+    dx = X - cx
+    dy = Y - cy
+
+    # Distance from center and corresponding ring for the wall
+    dist = np.hypot(dx, dy)
+    inner = 1.39 * radius
+    outer = 1.39 * radius + wall_thickness
+    ring_mask = (dist >= inner) & (dist < outer)
+
+    # Angular positions [-pi, pi)
+    ang = np.arctan2(dy, dx)
+
+    # Select random gap centers around the circle
+    gap_angles = rng_local.uniform(-np.pi, np.pi, size=num_gaps)
+    gap_mask = np.zeros_like(ring_mask, dtype=bool)
+    half = gap_width / 2.0
+    for ga in gap_angles:
+        # compute shortest angular distance
+        diff = np.abs((ang - ga + np.pi) % (2 * np.pi) - np.pi)
+        gap_mask |= (diff <= half)
+
+    # Paint the ring, except where gaps are
+    wall_mask = ring_mask & ~gap_mask
+    terrain[wall_mask] = 1.2
+    return terrain
+
+
+def generate_sinusoidal_canyon_map(
+    world_size=WORLD_SIZE, thickness=8, n_bridges=3, gap_width=3, seed=2025
+):
+    """
+    Flat map with a thick sinusoidal obstacle running left->right and a few narrow bridges (gaps).
+    Free space: < 1.0; Obstacles: 1.2
+    """
+
+    rng_local = np.random.default_rng(seed)
+    terrain = np.full((world_size, world_size), 0.8, dtype=np.float32)
+
+    x = np.arange(world_size)
+    amplitude = world_size * 0.18
+    period = world_size * 0.85
+    y_center = world_size * 0.5 + amplitude * np.sin(2 * np.pi * x / period)
+
+    # Paint thick band around centerline
+    half_t = thickness // 2
+    for xi in range(world_size):
+        yc = int(y_center[xi])
+        ymin = max(0, yc - half_t)
+        ymax = min(world_size, yc + half_t + 1)
+        terrain[ymin:ymax, xi] = 1.2
+
+    # Carve narrow 'bridges' (actual gaps through the obstacle band)
+    bridge_xs = rng_local.choice(np.arange(20, world_size - 20), size=n_bridges, replace=False)
+    for bx in bridge_xs:
+        yc = int(y_center[bx])
+        ymin = max(0, yc - half_t - gap_width // 2)
+        ymax = min(world_size, yc + half_t + gap_width // 2 + 1)
+        terrain[ymin:ymax, bx - gap_width // 2 : bx + gap_width // 2 + 1] = 0.8
+
+    return terrain
+
+
+def generate_double_wall_canyon_map(
+    world_size=WORLD_SIZE,
+    canyon_width=24,
+    wall_thickness=2,
+    n_gaps_per_wall=3,
+    gap_span=8,
+    seed=2025,
+):
+    """
+    Vertical meandering canyon with two walls and several short vertical gaps per wall.
+    """
+
+    rng_local = np.random.default_rng(seed)
+    terrain = np.full((world_size, world_size), 0.8, dtype=np.float32)
+
+    y = np.arange(world_size)
+    amplitude = world_size * 0.18
+    period = world_size * 0.85
+    x_center = world_size * 0.5 + amplitude * np.sin(2 * np.pi * y / period)
+
+    half_cw = canyon_width // 2
+    wt = max(1, int(wall_thickness))
+
+    # Carve canyon interior (free)
+    for yi in range(world_size):
+        xc = int(x_center[yi])
+        left = max(0, xc - half_cw)
+        right = min(world_size, xc + half_cw + 1)
+        terrain[yi, left:right] = 0.75
+
+    # Paint walls flanking the interior
+    for yi in range(world_size):
+        xc = int(x_center[yi])
+        left = max(0, xc - half_cw)
+        right = min(world_size, xc + half_cw + 1)
+
+        # left wall
+        lw_start = max(0, left - wt)
+        lw_end = min(world_size, left)
+        if lw_start < lw_end:
+            terrain[yi, lw_start:lw_end] = 1.2
+
+        # right wall
+        rw_start = max(0, right)
+        rw_end = min(world_size, right + wt)
+        if rw_start < rw_end:
+            terrain[yi, rw_start:rw_end] = 1.2
+
+    # Randomly place short vertical gaps in both walls
+    candidate_y = np.arange(20, world_size - 20)
+    gap_y_left = rng_local.choice(candidate_y, size=n_gaps_per_wall, replace=False)
+    gap_y_right = rng_local.choice(candidate_y, size=n_gaps_per_wall, replace=False)
+    half_span = max(0, gap_span // 2)
+
+    for gy in gap_y_left:
+        for yi in range(max(0, gy - half_span), min(world_size, gy + half_span + 1)):
+            xc = int(x_center[yi])
+            left = max(0, xc - half_cw)
+            lw_start = max(0, left - wt)
+            lw_end = min(world_size, left)
+            if lw_start < lw_end:
+                terrain[yi, lw_start:lw_end] = 0.75
+
+    for gy in gap_y_right:
+        for yi in range(max(0, gy - half_span), min(world_size, gy + half_span + 1)):
+            xc = int(x_center[yi])
+            right = min(world_size, xc + half_cw + 1)
+            rw_start = max(0, right)
+            rw_end = min(world_size, right + wt)
+            if rw_start < rw_end:
+                terrain[yi, rw_start:rw_end] = 0.75
+
+    return terrain
+
+# ======================================================================================
+#                                      AGENT
+# ======================================================================================
+
+class Agent:
+    """
+    A simple rover with a 5-weight policy vector:
+        w0: fog-seeking / exploration drive
+        w1: separation from neighbors
+        w2: jitter (randomness)
+        w3: "greediness" (used here for fog softmax temperature & bounce cooldown mapping)
+        w4: wall-avoidance (nearby obstacles + map edges)
+    """
+
+    def __init__(self, x, y, color):
+        self.pos = np.array([x, y], dtype=float)
+        self.policy = np.zeros(5)
+        self.path = [self.pos.copy()]
+        self.color = color
+        self.last_move = np.zeros(2)
+        self.bounce_cooldown = 0
+        self.speed = SPEED  # fixed per-step speed
+
+    def safe_move(self, env, move):
+        """
+        March along 'move' in unit steps, stopping if boundary or obstacle is encountered.
+
+        Returns
+        -------
+        pos : Last valid in-bounds, non-obstacle position.
+        hit : True if a boundary or obstacle was encountered.
+        normal : Estimated outward normal at collision (zero vector if no hit).
+        """
+
+        dist = float(np.linalg.norm(move))
+        if dist <= 1e-9:
+            return self.pos, False, np.zeros(2, dtype=float)
+
+        steps = int(np.ceil(dist))
+        step_move = move / steps
+        pos = self.pos.copy()
+        hit = False
+        normal = np.zeros(2, dtype=float)
+
+        for _ in range(steps):
+            next_pos = pos + step_move
+            x, y = int(next_pos[0]), int(next_pos[1])
+
+            # Boundary collision: compute outward normal back into the map
+            if not (0 <= x < WORLD_SIZE and 0 <= y < WORLD_SIZE):
+                hit = True
+                nx = 0.0 if (0 < next_pos[0] < WORLD_SIZE) else (-1.0 if next_pos[0] < 0 else 1.0)
+                ny = 0.0 if (0 < next_pos[1] < WORLD_SIZE) else (-1.0 if next_pos[1] < 0 else 1.0)
+                normal = np.array([nx, ny], dtype=float)
+                break
+
+            # Obstacle collision: estimate a normal
+            if env[y, x] >= 1.0:
+                hit = True
+                nx = int(env[min(y + 1, WORLD_SIZE - 1), x] >= 1.0) - int(env[max(y - 1, 0), x] >= 1.0)
+                ny = int(env[y, min(x + 1, WORLD_SIZE - 1)] >= 1.0) - int(env[y, max(x - 1, 0)] >= 1.0)
+                nx = float(nx)
+                ny = float(ny)
+
+                # Swap because nx looked at y±1; normalize if possible
+                n = np.array([ny, nx], dtype=float)
+                if np.linalg.norm(n) > 0:
+                    normal = n / np.linalg.norm(n)
+                else:
+                    # Fallback: vector from obstacle cell center to current pos
+                    normal = pos - (np.array([x, y], dtype=float) + 0.5)
+                    nrm = np.linalg.norm(normal)
+                    if nrm > 0:
+                        normal /= nrm
+                    else:
+                        normal = np.array([1.0, 0.0], dtype=float)
+                break
+
+            pos = next_pos
+
+        return pos, hit, normal
+
+    def step(self, env, fog, agents):
+        """
+        One agent step: either continue "cooldown sliding" after a collision, or
+        compute new steering from policy-blended drives and move accordingly.
+        """
+
+        # --- Continue collision cooldown sliding if active ---
+        if self.bounce_cooldown > 0:
+            xi, yi = self.pos.astype(int)
+            R = 4  # search radius for nearest obstacle cell
+            xmin, xmax = max(0, xi - R), min(WORLD_SIZE, xi + R + 1)
+            ymin, ymax = max(0, yi - R), min(WORLD_SIZE, yi + R + 1)
+            window = env[ymin:ymax, xmin:xmax]
+            oy, ox = np.nonzero(window >= 1.0)
+
+            if ox.size > 0:
+                # Find nearest obstacle cell center and compute outward normal
+                gx = ox + xmin
+                gy = oy + ymin
+                idx = np.argmin((gx - self.pos[0]) ** 2 + (gy - self.pos[1]) ** 2)
+                nearest = np.array([gx[idx] + 0.5, gy[idx] + 0.5], dtype=float)
+                n = self.pos - nearest
+                nn = np.linalg.norm(n)
+                n = n / nn if nn > 1e-12 else np.array([1.0, 0.0], dtype=float)
+
+                # Try both tangents; pick the farther advance
+                t = np.array([-n[1], n[0]], dtype=float)
+                t /= (np.linalg.norm(t) + 1e-12)
+
+                cand1, _, _ = self.safe_move(env, t * (0.8 * self.speed))
+                cand2, _, _ = self.safe_move(env, -t * (0.8 * self.speed))
+                d1 = np.linalg.norm(cand1 - self.pos)
+                d2 = np.linalg.norm(cand2 - self.pos)
+                move = (t if d1 >= d2 else -t) * (0.8 * self.speed)
+
+                # Small outward nudge to avoid staircased sticking
+                move = move + 0.1 * n
+            else:
+                # No nearby obstacle: fallback to last_slide vector
+                move = self.last_move
+
+            proposed, _, _ = self.safe_move(env, move)
+            progress = np.linalg.norm(proposed - self.pos)
+            self.pos = proposed
+            self.bounce_cooldown -= 1
+
+            # Escape hatch: abort cooldown if not moving (let policy re-steer)
+            if progress < 0.05:
+                self.bounce_cooldown = 0
+
+            # Fog clearing + path
+            x_int, y_int = self.pos.astype(int)
+            for dx, dy in CIRC_OFFSETS:
+                xx, yy = x_int + dx, y_int + dy
+                if 0 <= xx < WORLD_SIZE and 0 <= yy < WORLD_SIZE:
+                    fog[yy, xx] = 0
+            self.path.append(self.pos.copy())
+            return
+
+        # --- Compute policy-driven move (no active cooldown) ---
+
+        # Separation vector: soft inverse-square away from neighbors up to SEPARATION_RANGE
+        sep_vec = np.zeros(2, dtype=float)
+        for other in agents:
+            if other is self:
+                continue
+            offset = self.pos - other.pos
+            dist = np.linalg.norm(offset)
+            if dist <= 1e-9:
+                continue
+            dir_away = offset / dist
+            tail = (SEPARATION_D0 / max(SEPARATION_RANGE, 1e-6)) ** 2
+            strength = (SEPARATION_D0 / dist) ** 2 - tail
+            if strength > 0.0:
+                sep_vec += strength * dir_away
+
+        # Fog compass: sample nearby fog and pick a target with softmax over -Manhattan distance
+        x, y = self.pos.astype(int)
+        SEARCH_RADIUS = 50
+        xmin = max(0, x - SEARCH_RADIUS)
+        xmax = min(WORLD_SIZE, x + SEARCH_RADIUS + 1)
+        ymin = max(0, y - SEARCH_RADIUS)
+        ymax = min(WORLD_SIZE, y + SEARCH_RADIUS + 1)
+
+        fog_window = fog[ymin:ymax, xmin:xmax]
+        coords = np.argwhere(fog_window > 0.5)
+
+        if len(coords) > 0:
+            distances = np.sum(np.abs(coords - np.array([y - ymin, x - xmin])), axis=1)
+
+            # Temperature from w3: low => greedier (focus on nearest fog), high => exploratory
+            p = np.clip(self.policy[3], 0.0, 1.0)
+            T = 0.25 + 1.75 * p  # range [0.25, 2.0]
+
+            scores = -distances / (T + 1e-12)
+            scores -= scores.max()
+            probs = np.exp(scores)
+            probs /= probs.sum()
+
+            idx = rng.choice(len(coords), p=probs)
+            target = coords[idx]
+            fog_direction = np.array(
+                [target[1] + xmin - x, target[0] + ymin - y], dtype=float
+            )
+            if np.linalg.norm(fog_direction) > 0:
+                fog_direction /= np.linalg.norm(fog_direction)
+        else:
+            fog_direction = np.zeros(2)
+
+        # Jitter (random drive) and wall/edge repulsion field
+        jitter = np.random.uniform(-1, 1, 2)
+        WALL_SENSE_RADIUS = 4
+        wall_repulsion = np.zeros(2)
+
+        xmin, xmax = max(0, x - WALL_SENSE_RADIUS), min(WORLD_SIZE, x + WALL_SENSE_RADIUS + 1)
+        ymin, ymax = max(0, y - WALL_SENSE_RADIUS), min(WORLD_SIZE, y + WALL_SENSE_RADIUS + 1)
+        window = env[ymin:ymax, xmin:xmax]
+
+        obs_y, obs_x = np.nonzero(window >= 1.0)
+        if obs_x.size == 0:
+            wall_repulsion = np.zeros(2)
+        else:
+            global_x = obs_x + xmin
+            global_y = obs_y + ymin
+            deltas = np.stack([self.pos[0] - global_x, self.pos[1] - global_y], axis=1)
+            dists = np.linalg.norm(deltas, axis=1)
+            mask = dists > 0
+            wall_repulsion = (deltas[mask] / (dists[mask][:, None] ** 2)).sum(axis=0)
+
+        # Edge repulsion (mirror of wall field near map borders)
+        edge_repulsion = np.zeros(2)
+        margin = WALL_SENSE_RADIUS
+        if self.pos[0] < margin:
+            edge_repulsion[0] += 1.0 / max(self.pos[0], 0.1)
+        if self.pos[0] > WORLD_SIZE - margin:
+            edge_repulsion[0] -= 1.0 / max(WORLD_SIZE - self.pos[0], 0.1)
+        if self.pos[1] < margin:
+            edge_repulsion[1] += 1.0 / max(self.pos[1], 0.1)
+        if self.pos[1] > WORLD_SIZE - margin:
+            edge_repulsion[1] -= 1.0 / max(WORLD_SIZE - self.pos[1], 0.1)
+        wall_repulsion += edge_repulsion
+
+        # Helper: unit vector (safe for near-zero)
+        def unit(v):
+            n = np.linalg.norm(v)
+            return v / n if n > 1e-12 else v
+
+        # Exploration drive falls back to random direction if no fog direction exists
+        exploration_drive = unit(fog_direction if np.linalg.norm(fog_direction) > 0 else np.random.uniform(-1, 1, 2))
+        sep_vec = unit(sep_vec)
+        jitter = unit(jitter)
+        wall_repulsion = unit(wall_repulsion)
+
+        # Blend the drives with policy weights (w0,w1,w2,w4). w3 is used elsewhere.
+        goal_vec = (
+              self.policy[0] * exploration_drive
+            + self.policy[1] * sep_vec
+            + self.policy[2] * jitter
+            + self.policy[4] * wall_repulsion
+        )
+
+        # Normalize blended vector and scale to constant speed
+        move_norm = np.linalg.norm(goal_vec)
+        if move_norm > 0:
+            move = goal_vec / move_norm * self.speed
+        else:
+            move = np.random.uniform(-1, 1, 2)
+            move = move / np.linalg.norm(move) * self.speed
+
+        # Proposed move with boundary reflection, then obstacle-safe march
+        proposed = self.pos + move
+        x, y = proposed
+        if not (0 <= x < WORLD_SIZE):
+            move[0] = -move[0]
+        if not (0 <= y < WORLD_SIZE):
+            move[1] = -move[1]
+        proposed, hit, normal = self.safe_move(env, move)
+
+        # On collision: remove normal component and slide along wall; enter cooldown
+        if hit:
+            n = normal
+            dot = np.dot(move, n)
+            move_slide = move - dot * n
+
+            # If the slide vector is tiny (corner), choose a tangential nudge
+            if np.linalg.norm(move_slide) < 1e-6:
+                t = np.array([-n[1], n[0]], dtype=float)
+                move_slide = t * self.speed * 0.6
+            else:
+                move_slide = (move_slide / (np.linalg.norm(move_slide) + 1e-12)) * (self.speed * 0.8)
+
+            new_pos, _, _ = self.safe_move(env, move_slide)
+            self.last_move = move_slide.copy()
+
+            # Fixed cooldown (keeps original behavior).
+            self.bounce_cooldown = BOUNCE_FRAMES_MAX - 1  # 1..BOUNCE_FRAMES_MAX frames
+            proposed = new_pos
+
+        # Commit position
+        self.pos = proposed
+
+        # Clear fog in circular footprint and log path
+        x, y = self.pos.astype(int)
+        for dx, dy in CIRC_OFFSETS:
+            xi, yj = x + dx, y + dy
+            if 0 <= xi < WORLD_SIZE and 0 <= yj < WORLD_SIZE:
+                fog[yj, xi] = 0
+
+        self.path.append(self.pos.copy())
+
+# ======================================================================================
+#                                 UTILITY FUNCTIONS
+# ======================================================================================
+
+def random_spawn_points(terrain, n_agents, safe_zone=(20, 20)):
+    """
+    Spawn agents within a 'safe' bottom-left zone where terrain is not an obstacle.
+    """
+
+    points = []
+    while len(points) < n_agents:
+        x = rng.integers(10, safe_zone[0])
+        y = rng.integers(10, safe_zone[1])
+        if terrain[y, x] < 1.0:
+            points.append((x, y))
+    return points
+
+
+def generate_random_terrain(n_obstacles=10, obstacle_size=10):
+    """
+    Crater base with randomly placed square obstacles (non-overlapping).
+    """
+
+    terrain = generate_crater(WORLD_SIZE, CRATER_CENTER, CRATER_RADIUS)
+    occupied = np.zeros((WORLD_SIZE, WORLD_SIZE), dtype=bool)
+    for _ in range(n_obstacles):
+        for _ in range(100):
+            x = rng.integers(0, WORLD_SIZE - obstacle_size)
+            y = rng.integers(0, WORLD_SIZE - obstacle_size)
+            if not occupied[y : y + obstacle_size, x : x + obstacle_size].any():
+                terrain[y : y + obstacle_size, x : x + obstacle_size] = 1.2
+                occupied[y : y + obstacle_size, x : x + obstacle_size] = True
+                break
+    return terrain
+
+
+def compute_exploration_time(fog, fog_history, threshold=0.95):
+    """
+    Return the first step index at which cleared fog fraction >= threshold.
+    If never reached, return total number of recorded steps.
+    """
+
+    total = fog.size
+    for step, f in enumerate(fog_history):
+        if np.sum(f == 0) / total >= threshold:
+            return step
+    return len(fog_history)
+
+
+def compute_redundant_coverage_penalty(paths, fog_history):
+    """
+    Penalize visits to already-cleared cells over the episode.
+    """
+
+    penalty = 0.0
+    for step in range(len(fog_history)):
+        for path in paths:
+            if step < len(path):
+                x, y = np.clip(path[step].astype(int), 0, WORLD_SIZE - 1)
+                if step > 0:
+                    prev_fog = fog_history[step - 1]
+                    if prev_fog[y, x] == 0:
+                        penalty += 1.0
+    return penalty
+
+
+def run_swarm_episode(policy, terrain):
+    """
+    Simulate one episode on the given terrain using a shared policy vector.
+    Returns a fitness composed of coverage, speed bonus, and efficiency.
+    """
+
+    fog = np.ones((WORLD_SIZE, WORLD_SIZE), dtype=np.uint8)
+    spawn_points = random_spawn_points(terrain, N_AGENTS)
+    agents = [Agent(x, y, color="red") for x, y in spawn_points]
+    for agent in agents:
+        agent.policy = policy.copy()
+
+    fog_history = []
+    for _ in range(MAX_STEPS):
+        for agent in agents:
+            agent.step(terrain, fog, agents)
+        fog_history.append(fog.copy())
+
+    redundancy_penalty = compute_redundant_coverage_penalty([a.path for a in agents], fog_history)
+    fog_cleared = np.sum(fog == 0) / fog.size
+
+    # Multi-threshold speed bonus
+    thresholds = (0.25, 0.50, 0.75, 0.90, 0.95)
+    weights = np.array([0.1, 0.4, 1.0, 1.5, 2.0], dtype=float)
+    weights /= weights.sum()
+
+    times = [compute_exploration_time(fog, fog_history, threshold=t) for t in thresholds]
+    T = len(fog_history)
+
+    parts = [max(0.0, 1.0 - (t / T)) for t in times]  # earlier completion => higher score
+    speed_bonus = float(np.dot(weights, parts))        # [0,1]
+
+    redundancy_rate = redundancy_penalty / (N_AGENTS * MAX_STEPS)  # [0,1]
+    efficiency = 1 - redundancy_rate
+
+    fitness = 0.6 * fog_cleared + 0.2 * speed_bonus + 0.2 * efficiency
+    return fitness
+
+
+def mutate_policy(policy, rate):
+    """
+    Add Gaussian noise to each weight with probability 'rate'.
+    Clamp w3 to [0,1] (used as temperature/greediness dial).
+    """
+
+    new = policy.copy()
+    for i in range(5):
+        if rng.random() < rate:
+            new[i] += rng.normal(0, 0.2)
+    new[3] = np.clip(new[3], 0.0, 1.0)
+    return new
+
+
+def visualize_policy_on_terrain(policy, terrain, title="Swarm Exploration"):
+    """
+    Initializes agents but does not draw inline.
+    """
+
+    fog = np.ones((WORLD_SIZE, WORLD_SIZE), dtype=np.float32)
+    spawn_points = random_spawn_points(terrain, N_AGENTS)
+    agents = [Agent(x, y, color=plt.colormaps.get_cmap("tab10")(i / N_AGENTS)) for i, (x, y) in enumerate(spawn_points)]
+    for agent in agents:
+        agent.policy = policy.copy()
+
+
+def evolve_swarm_population(generations=150, pop_size=10, elite_frac=0.3, mutation_rate=0.1):
+    """
+    Evolve a population of 5D policies using (μ+λ) with elites + mutations.
+    Returns:
+        best_policy, best_fitnesses, avg_fitnesses, best_policies_hist
+    """
+
+    template = np.array([0.01, 0.01, 1.00, 0.5, 0.01], float)
+    population = [template + rng.normal(0, 0.01, 5) for _ in range(pop_size)]
+
+    best_fitnesses = []
+    avg_fitnesses = []
+    best_policies_hist = []
+
+    for gen in range(generations):
+        print(f"\n=== Generation {gen + 1} ===")
+
+        # Random training terrain each generation
+        n_obstacles = rng.integers(40, 60)
+        terrain = generate_random_terrain(n_obstacles=n_obstacles, obstacle_size=8)
+
+        # Parallel evaluation of population
+        fitnesses = Parallel(n_jobs=5)(
+            delayed(run_swarm_episode)(p, terrain) for p in population
+        )
+        ranked = sorted(zip(fitnesses, population), key=lambda x: -x[0])
+
+        best_fit = ranked[0][0]
+        avg_fit = float(np.mean(fitnesses))
+        best_fitnesses.append(best_fit)
+        avg_fitnesses.append(avg_fit)
+        best_policies_hist.append(ranked[0][1].copy())
+
+        print(f"Top fitness: {best_fit:.4f} | Avg fitness: {avg_fit:.4f}")
+
+        # Elitism
+        n_elite = int(elite_frac * pop_size)
+        elites = [deepcopy(p) for _, p in ranked[:n_elite]]
+
+        # Refill population by mutating elites
+        new_population = elites.copy()
+        while len(new_population) < pop_size:
+            parent = deepcopy(rng.choice(elites))
+            child = mutate_policy(parent, mutation_rate)
+            child[2] = max(0.05, child[2])  # keep some jitter
+            new_population.append(child)
+
+        population = new_population
+
+        # Optional visualization for Gen 1 (kept as original behavior)
+        if gen < 1:
+            fog = np.ones((WORLD_SIZE, WORLD_SIZE), dtype=np.float32)
+            spawn_points = random_spawn_points(terrain, N_AGENTS)
+            agents = [Agent(x, y, color=plt.colormaps.get_cmap("tab10")(i / N_AGENTS)) for i, (x, y) in enumerate(spawn_points)]
+            for agent in agents:
+                agent.policy = ranked[0][1].copy()
+
+            fog_states = []
+            for _ in range(MAX_STEPS):
+                for agent in agents:
+                    agent.step(terrain, fog, agents)
+                fog_states.append(fog.copy())
+
+            # Terrain colormap with extra slot for obstacles
+            terrain_cmap = plt.get_cmap("terrain", 256)
+            color_array = terrain_cmap(np.linspace(0, 1, 256))
+            color_array = np.vstack([color_array, [0, 0, 0, 1]])
+            custom_cmap = ListedColormap(color_array)
+            bounds = np.linspace(0, 1.2, 258)
+            norm = BoundaryNorm(bounds, custom_cmap.N)
+
+            fig, ax = plt.subplots()
+            ax.imshow(terrain, cmap=custom_cmap, norm=norm, origin="lower")
+
+            # Fog overlay (alpha channel encodes fog)
+            fog_rgba = np.zeros((WORLD_SIZE, WORLD_SIZE, 4), dtype=np.float32)
+            fog_rgba[..., :3] = 0.5
+            fog_rgba[..., 3] = fog_states[0] * 0.95
+            fog_img = ax.imshow(fog_rgba, origin="lower", animated=True)
+
+            lines = [ax.plot([], [], lw=2, color=agent.color)[0] for agent in agents]
+
+            def init():
+                for line in lines:
+                    line.set_data([], [])
+                return lines + [fog_img]
+
+            def update(frame):
+                fog_rgba[..., 3] = fog_states[frame] * 0.95
+                fog_img.set_array(fog_rgba)
+                for i, agent in enumerate(agents):
+                    path = np.array(agent.path[:frame])
+                    if len(path) > 1:
+                        lines[i].set_data(path[:, 0], path[:, 1])
+                return lines + [fog_img]
+
+            ani = animation.FuncAnimation(
+                fig, update, frames=MAX_STEPS, init_func=init, blit=False, interval=100
+            )
+            plt.title("First Generation - Random Training Environment")
+            plt.show()
+
+    # Return best policy (from last ranking), history arrays, and per-gen best policy record
+    return ranked[0][1], best_fitnesses, avg_fitnesses, best_policies_hist
+
+
+# ======================================================================================
+#                                       MAIN RUN
+# ======================================================================================
+
+# === Run Evolution ===
+best_policy, best_fitnesses, avg_fitnesses, best_hist = evolve_swarm_population()
+print("\nBEST POLICY FOUND:", best_policy)
+
+
+# ======================================================================================
+#                             DEMO SCENARIOS / VISUALIZATION
+# ======================================================================================
+
+# === Final Visualization on crater with wall and gaps ===
+terrain = generate_crater(WORLD_SIZE, CRATER_CENTER, CRATER_RADIUS)
+terrain = add_crater_wall_with_gaps(
+    terrain, CRATER_CENTER, CRATER_RADIUS + 2, wall_thickness=4, num_gaps=4, seed=420
+)
+
+fog = np.ones((WORLD_SIZE, WORLD_SIZE), dtype=np.float32)
+spawn_points = random_spawn_points(terrain, N_AGENTS)
+agents = [Agent(x, y, color=plt.colormaps.get_cmap("tab10")(i / N_AGENTS)) for i, (x, y) in enumerate(spawn_points)]
+for agent in agents:
+    agent.policy = best_policy.copy()
+
+fog_states = []
+for _ in range(MAX_STEPS):
+    for agent in agents:
+        agent.step(terrain, fog, agents)
+    fog_states.append(fog.copy())
+
+terrain_cmap = plt.get_cmap("terrain", 256)
+color_array = terrain_cmap(np.linspace(0, 1, 256))
+color_array = np.vstack([color_array, [0, 0, 0, 1]])
+custom_cmap = ListedColormap(color_array)
+bounds = np.linspace(0, 1.2, 258)
+norm = BoundaryNorm(bounds, custom_cmap.N)
+
+fig, ax = plt.subplots()
+terrain_img = ax.imshow(terrain, cmap=custom_cmap, norm=norm, origin="lower")
+
+fog_rgba = np.zeros((WORLD_SIZE, WORLD_SIZE, 4), dtype=np.float32)
+fog_rgba[..., :3] = 0.5
+fog_rgba[..., 3] = fog_states[0] * 0.95
+fog_img = ax.imshow(fog_rgba, origin="lower", animated=True)
+
+lines = [ax.plot([], [], lw=2, color=agent.color)[0] for agent in agents]
+
+def init():
+    for line in lines:
+        line.set_data([], [])
+    return lines + [fog_img]
+
+def update(frame):
+    fog_rgba[..., 3] = fog_states[frame] * 0.95
+    fog_img.set_array(fog_rgba)
+    for i, agent in enumerate(agents):
+        path = np.array(agent.path[:frame])
+        if len(path) > 1:
+            lines[i].set_data(path[:, 0], path[:, 1])
+    return lines + [fog_img]
+
+ani = animation.FuncAnimation(fig, update, frames=MAX_STEPS, init_func=init, blit=False, interval=100)
+plt.title("Evolved Policy - Steep-Walled Crater Scenario")
+plt.show()
+
+frame = MAX_STEPS - 1  # pick any frame index (0..MAX_STEPS-1)
+
+update(frame)                 # call your update() to draw that frame
+fig.canvas.draw()             # ensure the canvas is rendered
+fig.savefig(
+    "snapshot_crater_f.png",
+    dpi=400,                  # high resolution
+    bbox_inches="tight",
+    pad_inches=0.02
+)
+
+
+# === Additional Test: Sinusoidal Canyon with Bridges ===
+terrain_canyon = generate_sinusoidal_canyon_map(
+    world_size=WORLD_SIZE, thickness=5, n_bridges=4, gap_width=8, seed=420
+)
+
+fog = np.ones((WORLD_SIZE, WORLD_SIZE), dtype=np.float32)
+spawn_points = random_spawn_points(terrain_canyon, N_AGENTS)
+agents = [Agent(x, y, color=plt.colormaps.get_cmap("tab10")(i / N_AGENTS)) for i, (x, y) in enumerate(spawn_points)]
+for agent in agents:
+    agent.policy = best_policy.copy()
+
+fog_states = []
+for _ in range(MAX_STEPS):
+    for agent in agents:
+        agent.step(terrain_canyon, fog, agents)
+    fog_states.append(fog.copy())
+
+terrain_cmap = plt.get_cmap("terrain", 256)
+color_array = terrain_cmap(np.linspace(0, 1, 256))
+color_array = np.vstack([color_array, [0, 0, 0, 1]])
+custom_cmap = ListedColormap(color_array)
+bounds = np.linspace(0, 1.2, 258)
+norm = BoundaryNorm(bounds, custom_cmap.N)
+
+fig, ax = plt.subplots()
+ax.imshow(terrain_canyon, cmap=custom_cmap, norm=norm, origin="lower")
+
+fog_rgba = np.zeros((WORLD_SIZE, WORLD_SIZE, 4), dtype=np.float32)
+fog_rgba[..., :3] = 0.5
+fog_rgba[..., 3] = fog_states[0] * 0.95
+fog_img = ax.imshow(fog_rgba, origin="lower", animated=True)
+
+lines = [ax.plot([], [], lw=2, color=agent.color)[0] for agent in agents]
+
+def init():
+    for line in lines:
+        line.set_data([], [])
+    return lines + [fog_img]
+
+def update(frame):
+    fog_rgba[..., 3] = fog_states[frame] * 0.95
+    fog_img.set_array(fog_rgba)
+    for i, agent in enumerate(agents):
+        path = np.array(agent.path[:frame])
+        if len(path) > 1:
+            lines[i].set_data(path[:, 0], path[:, 1])
+    return lines + [fog_img]
+
+ani = animation.FuncAnimation(fig, update, frames=MAX_STEPS, init_func=init, blit=False, interval=100)
+plt.title("Evolved Policy - Crossable Rille Scenario")
+plt.show()
+
+frame = MAX_STEPS - 1  # pick any frame index (0..MAX_STEPS-1)
+
+update(frame)                 # call your update() to draw that frame
+fig.canvas.draw()             # ensure the canvas is rendered
+fig.savefig(
+    "snapshot_rille_f.png",
+    dpi=400,                  # high resolution
+    bbox_inches="tight",
+    pad_inches=0.02
+)
+
+
+
+# === Additional Test: Double-Wall Canyon with Gaps ===
+terrain_canyon2 = generate_double_wall_canyon_map(
+    world_size=WORLD_SIZE,
+    canyon_width=28,
+    wall_thickness=5,
+    n_gaps_per_wall=4,
+    gap_span=10,
+    seed=420,
+)
+
+fog = np.ones((WORLD_SIZE, WORLD_SIZE), dtype=np.float32)
+spawn_points = random_spawn_points(terrain_canyon2, N_AGENTS)
+agents = [Agent(x, y, color=plt.colormaps.get_cmap("tab10")(i / N_AGENTS)) for i, (x, y) in enumerate(spawn_points)]
+for agent in agents:
+    agent.policy = best_policy.copy()
+
+fog_states = []
+for _ in range(MAX_STEPS):
+    for agent in agents:
+        agent.step(terrain_canyon2, fog, agents)
+    fog_states.append(fog.copy())
+
+terrain_cmap = plt.get_cmap("terrain", 256)
+color_array = terrain_cmap(np.linspace(0, 1, 256))
+color_array = np.vstack([color_array, [0, 0, 0, 1]])
+custom_cmap = ListedColormap(color_array)
+bounds = np.linspace(0, 1.2, 258)
+norm = BoundaryNorm(bounds, custom_cmap.N)
+
+fig, ax = plt.subplots()
+ax.imshow(terrain_canyon2, cmap=custom_cmap, norm=norm, origin="lower")
+
+fog_rgba = np.zeros((WORLD_SIZE, WORLD_SIZE, 4), dtype=np.float32)
+fog_rgba[..., :3] = 0.5
+fog_rgba[..., 3] = fog_states[0] * 0.95
+fog_img = ax.imshow(fog_rgba, origin="lower", animated=True)
+
+lines = [ax.plot([], [], lw=2, color=agent.color)[0] for agent in agents]
+
+def init():
+    for line in lines:
+        line.set_data([], [])
+    return lines + [fog_img]
+
+def update(frame):
+    fog_rgba[..., 3] = fog_states[frame] * 0.95
+    fog_img.set_array(fog_rgba)
+    for i, agent in enumerate(agents):
+        path = np.array(agent.path[:frame])
+        if len(path) > 1:
+            lines[i].set_data(path[:, 0], path[:, 1])
+    return lines + [fog_img]
+
+ani = animation.FuncAnimation(fig, update, frames=MAX_STEPS, init_func=init, blit=False, interval=100)
+plt.title("Evolved Policy - Steep-Walled Canyon Scenario")
+plt.show()
+
+frame = MAX_STEPS - 1  # pick any frame index (0..MAX_STEPS-1)
+
+update(frame)                 # call your update() to draw that frame
+fig.canvas.draw()             # ensure the canvas is rendered
+fig.savefig(
+    "snapshot_canyon_f.png",
+    dpi=400,                  # high resolution
+    bbox_inches="tight",
+    pad_inches=0.02
+)
+
+
+# ======================================================================================
+#                              FITNESS CURVES (RAW & SMOOTHED)
+# ======================================================================================
+
+# Raw curves
+plt.figure(figsize=(8, 5))
+plt.plot(best_fitnesses, label="Best Fitness", marker="o", markersize=5)
+plt.plot(avg_fitnesses, label="Average Fitness", marker="x", markersize=5)
+plt.xlabel("Generation")
+plt.ylabel("Fitness")
+plt.title("Fitness Progress Over Generations")
+plt.grid(True)
+plt.legend()
+plt.show()
+
+# Smoothed interpolation helpers
+gen = np.arange(1, len(best_fitnesses) + 1, dtype=float)
+best_fitnesses = np.asarray(best_fitnesses, dtype=float)
+avg_fitnesses = np.asarray(avg_fitnesses, dtype=float)
+
+def smooth_interp(x, y, smooth=0.7, num=600):
+    """
+    Return a smooth curve through (x,y) using UnivariateSpline if available; else MA+interp.
+    """
+
+    try:
+        from scipy.interpolate import UnivariateSpline
+        spl = UnivariateSpline(x, y, s=smooth * len(x))
+        xs = np.linspace(x[0], x[-1], num)
+        ys = spl(xs)
+        return xs, ys
+    except Exception:
+        # Fallback: moving average + linear interpolation
+        w = max(3, int(0.15 * len(y)))
+        if w % 2 == 0:
+            w += 1
+        pad = w // 2
+        ypad = np.pad(y, (pad, pad), mode="edge")
+        y_smooth = np.convolve(ypad, np.ones(w) / w, mode="valid")
+        xs = np.linspace(x[0], x[-1], num)
+        ys = np.interp(xs, x, y_smooth)
+        return xs, ys
+
+# Build smoothed curves
+xs_best, ys_best = smooth_interp(gen, best_fitnesses, smooth=1.2, num=400)
+xs_avg, ys_avg = smooth_interp(gen, avg_fitnesses, smooth=1.2, num=400)
+
+# Plot smoothed lines
+plt.figure(figsize=(8, 5))
+plt.plot(xs_best, ys_best, label="Best fitness - Smoothed")
+plt.plot(xs_avg, ys_avg, label="Average fitness - Smoothed")
+plt.xlabel("Generation")
+plt.ylabel("Fitness")
+plt.title("Evolution fitness - Smoothed interpolation)")
+plt.grid(True)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+
+def plot_best_policy_heatmap(
+    best_policies_hist, title="Best policy weights over generations",
+    filename=None, cmap="coolwarm", normalize=None
+):
+    """
+    Visualize the best policy per generation as a 5 x G heatmap.
+    """
+
+    P = np.asarray(best_policies_hist, dtype=float)  # [G,5]
+    if P.ndim != 2 or P.shape[1] != 5:
+        raise ValueError("best_policies_hist must be [G, 5]")
+
+    # No normalization: use raw weights directly
+    Pvis = P
+
+    fig, ax = plt.subplots(figsize=(7.2, 4))
+    im = ax.imshow(Pvis.T, aspect="auto", cmap=cmap, origin="lower")
+    ax.set_yticks(np.arange(5))
+    ax.set_yticklabels(LABELS)
+    ax.set_xlabel("Generation")
+    ax.set_title(title)
+    cbar = fig.colorbar(im, ax=ax, shrink=0.85)
+    cbar.set_label("Weight value")
+
+    if filename:
+        plt.savefig(filename, dpi=150, bbox_inches="tight")
+        print(f"Saved heatmap to {filename}")
+    plt.show()
+    return fig, ax
+
+# Render heatmap (also saved to file)
+plot_best_policy_heatmap(best_hist, filename="best_policy_heatmap.png")
